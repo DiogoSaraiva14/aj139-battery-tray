@@ -3,6 +3,8 @@
 // Build:  build.cmd            (C# 5 compiler that ships with Windows / .NET Framework 4)
 // Usage:  AJ139Tray.exe        tray icon
 //         AJ139Tray.exe --selftest
+//         AJ139Tray.exe --watch [seconds]    (live readings on the console)
+//         AJ139Tray.exe --toast              (test notification; also creates the Start Menu shortcut)
 //         AJ139Tray.exe --preview <folder>   (PNG renders of icons and panel)
 using System;
 using System.Collections.Generic;
@@ -28,7 +30,7 @@ static class AjBattery {
 
   // FA status messages: [0] report id, [1] 0xAA magic, [2] 0xFA, [3] 0x00 periodic / 0xAE event, [5] sub-type
   // battery: sub-type 0x38, [10] = %. [10] agrees across both message types and read 100 after a full charge;
-  // [4] (used before) differs by type and reached 111, so it is some other scale.
+  // [4] (used before) is [10] + 11, or + 12 while the cable is connected: a checksum-like byte, not a second reading.
   public static int Parse(byte[] b, int n) {
     if (n >= 11 && b[1] == 0xAA && b[2] == 0xFA && b[5] == 0x38 && b[10] <= 100) return b[10];
     return -1;
@@ -444,7 +446,8 @@ sealed class Painter : IDisposable {
       // DPI stages
       g.FillRectangle(track, pad, Px(176), W - 2 * pad, Math.Max(1f, S));
       g.DrawString("DPI", fLabel, fg, pad, Px(186));
-      string src = st.DpiChanged > st.DpiRead ? "changed on mouse " + st.DpiChanged.ToString("HH:mm")
+      // the DPI frame is also sent when the mouse wakes from idle, so this is "seen", not necessarily "changed"
+      string src = st.DpiChanged > st.DpiRead ? "seen on mouse " + st.DpiChanged.ToString("HH:mm")
                  : st.Dpi.Length > 0 ? "from AJAZZ app, " + st.DpiRead.ToString("dd MMM HH:mm") : "";
       g.DrawString(src, fSmall, sub, new RectangleF(0, Px(187), W - pad, Px(20)), far);
       if (st.Dpi.Length == 0) {

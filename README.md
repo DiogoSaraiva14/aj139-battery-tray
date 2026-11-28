@@ -7,7 +7,7 @@
 [![CI](https://github.com/DiogoSaraiva14/aj139-battery-tray/actions/workflows/ci.yml/badge.svg)](https://github.com/DiogoSaraiva14/aj139-battery-tray/actions/workflows/ci.yml)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4)
 ![.NET Framework](https://img.shields.io/badge/.NET%20Framework-4.x-512BD4)
-![Size](https://img.shields.io/badge/exe-~26%20KB-brightgreen)
+![Size](https://img.shields.io/badge/exe-~39%20KB-brightgreen)
 ![Read-only](https://img.shields.io/badge/mouse-read--only-informational)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
@@ -25,10 +25,14 @@ The vendor software has no tray mode and no battery percentage, and the USB prot
 - **Charging indicator.** A lightning bolt replaces the number while the cable is connected, and the panel says "Charging". A sound and a Windows notification ("Fully charged") fire once, after 3 charging reports in a row at 100 (on the cable the reading reaches 100 a few minutes before it settles). The notification stays in the notification centre until you clear it. To receive it the app creates a Start Menu shortcut named "AJ139 Battery Tray", which Windows requires before it accepts toasts from a desktop exe; delete the shortcut to remove it. After unplugging, the level starts fresh from the next reading.
 - **Stable readings.** The mouse reports battery in coarse steps with load dips; the app filters these so the number doesn't jump around (see [Battery display](#battery-display)).
 - **Read-only.** It only listens to the receiver and never writes to the mouse.
-- **Lightweight.** One ~26 KB exe, ~0% CPU and ~34 MB RAM when idle. The icon appears only while the receiver is plugged in.
+- **Lightweight.** One ~39 KB exe, ~0% CPU and ~40 MB RAM when idle. The icon appears only while the receiver is plugged in.
 
 <p align="center">
-  <img src="docs/icons.png" alt="Tray icons at each battery level" width="520">
+  <img src="docs/icons.png" alt="Tray icons at each battery level, an unknown state and the charging bolt" width="560">
+</p>
+
+<p align="center">
+  <img src="docs/charging.png" alt="Details panel while charging" width="320">
 </p>
 
 ## Quick start
@@ -97,7 +101,8 @@ Replaying the logged day through this rule gives 100 → 97 → 93 → 90 (3 cha
 | No tray icon | The receiver isn't plugged in, or isn't the 2.4G receiver (`VID A8A5`, `PID 2255`). Bluetooth isn't supported |
 | Icon shows `--` | The receiver is present but no report has arrived yet; the mouse sends one about once a minute |
 | Percentage looks stuck | Normal: the mouse reports in coarse steps and the app only moves down between charges |
-| Something looks wrong | Check `log.txt` next to the exe: it holds every raw status message, DPI change and read error |
+| Something looks wrong | Check `log.txt` next to the exe: it holds every raw status message, DPI change, read error, crash and power event. At 200 KB it rolls over to `log.txt.old` |
+| No "Fully charged" banner | Windows decides whether a new app shows banners. The notification still lands in the notification centre and a sound plays |
 
 ## Repository layout
 
@@ -106,8 +111,9 @@ Replaying the logged day through this rule gives 100 → 97 → 93 → 90 (3 cha
 | `aj139-tray.cs` | The whole app: receiver reader and battery filter, tray icon, details panel |
 | `build.cmd` | Builds `AJ139Tray.exe` with the compiler that ships with Windows |
 | `tools/hidprobe.ps1` | Read-only probe used to find the protocol |
-| `docs/` | Screenshots |
+| `docs/` | Screenshots (regenerate with `AJ139Tray.exe --preview <dir>`) |
 | `.github/workflows/ci.yml` | Builds and runs `--selftest` on every push and pull request |
+| `LICENSE` | MIT |
 
 `hidprobe.ps1` lists a device's vendor HID channels and logs everything they send:
 
@@ -126,15 +132,16 @@ A read-only probe of the mouse paired over Bluetooth Low Energy (no writes to th
 | Vendor service | `02F00000-0000-0000-0000-00000000FE00` with four characteristics: `FF00` (read, empty), `FF03` (read, empty), `FF02` (read + notify, reads `ntf_enable`), `FF01` (write, the command channel) |
 | Notifications | Enabling them on `FF02` worked, but nothing arrived in 150 s. Over the 2.4G receiver the mouse sends a status report about once a minute by itself; over Bluetooth it seems to answer only after a command on `FF01`. The probe's listener may also have missed events |
 
-So the tray cannot show the battery over Bluetooth, and the app only appears while the 2.4G receiver is plugged in. Getting the battery over Bluetooth would need the command protocol, which is not published and was not guessed at.
+So the tray cannot show the battery over Bluetooth, and the app only appears while the 2.4G receiver is plugged in. Getting the battery over Bluetooth would need the command protocol, which is not published and was not guessed at. The AJAZZ vendor app only works over the dongle or the cable, so there is nothing to capture for Bluetooth, and it is not planned.
+
 ## Roadmap
 
 - [x] Full discharge test (100% to dead mouse) and the filter fixes it led to.
 - [x] Charging detection (byte 11) and low-battery filter.
-- [x] **Full-charge signal:** confirmed on 28 Nov: on the cable the reading sat at 88–90 for over an hour, climbed to 100 and then stayed there; the charging flag stays on until unplugging. Windows can still hide the balloon, so a sound plays too.
+- [x] **Full-charge signal:** confirmed on 28 Nov: on the cable the reading sat at 88–90 for over an hour, climbed to 100 and then stayed there; the charging flag stays on until unplugging. The alert is a toast plus a sound.
 - [ ] **New full drain log** with the current build, to check the low-battery median rule and the time-left estimate against a complete discharge.
 - [x] **Bluetooth probe (28 Nov):** read-only look at the mouse over Bluetooth Low Energy, see [Bluetooth](#bluetooth). No battery is readable without the vendor command protocol.
-- [ ] **Bluetooth battery:** needs the command protocol on the vendor service (`FF01` write, `FF02` notify). Not attempted: commands would be guesses.
+- [x] **Bluetooth battery / DPI switching:** decided against. The vendor app only works over the dongle or the cable, so there is no protocol to learn, and the tray stays read-only.
 
 ## Contributing
 
