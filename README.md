@@ -115,13 +115,26 @@ Replaying the logged day through this rule gives 100 → 97 → 93 → 90 (3 cha
 powershell -ExecutionPolicy Bypass -File tools\hidprobe.ps1 -VendorId A8A5 -ProductId 2255 -ListenSec 60
 ```
 
+## Bluetooth
+
+A read-only probe of the mouse paired over Bluetooth Low Energy (no writes to the command channel):
+
+| Item | Finding |
+|---|---|
+| Chip | Freqchip, model `Fr-BLE-1.0`, firmware 6.1.2, software 2.2.0 |
+| Standard services | Generic Access, Generic Attribute, Device Information, HID over GATT. **No Battery service**, and Windows shows no battery percentage for the device |
+| Vendor service | `02F00000-0000-0000-0000-00000000FE00` with four characteristics: `FF00` (read, empty), `FF03` (read, empty), `FF02` (read + notify, reads `ntf_enable`), `FF01` (write, the command channel) |
+| Notifications | Enabling them on `FF02` worked, but nothing arrived in 150 s. Over the 2.4G receiver the mouse sends a status report about once a minute by itself; over Bluetooth it seems to answer only after a command on `FF01`. The probe's listener may also have missed events |
+
+So the tray cannot show the battery over Bluetooth, and the app only appears while the 2.4G receiver is plugged in. Getting the battery over Bluetooth would need the command protocol, which is not published and was not guessed at.
 ## Roadmap
 
 - [x] Full discharge test (100% to dead mouse) and the filter fixes it led to.
 - [x] Charging detection (byte 11) and low-battery filter.
 - [x] **Full-charge signal:** confirmed on 28 Nov: on the cable the reading sat at 88–90 for over an hour, climbed to 100 and then stayed there; the charging flag stays on until unplugging. Windows can still hide the balloon, so a sound plays too.
 - [ ] **New full drain log** with the current build, to check the low-battery median rule and the time-left estimate against a complete discharge.
-- [ ] **Bluetooth:** test what the mouse sends over Bluetooth. Only the 2.4G receiver has been tested, so Bluetooth battery and DPI reporting are unknown.
+- [x] **Bluetooth probe (28 Nov):** read-only look at the mouse over Bluetooth Low Energy, see [Bluetooth](#bluetooth). No battery is readable without the vendor command protocol.
+- [ ] **Bluetooth battery:** needs the command protocol on the vendor service (`FF01` write, `FF02` notify). Not attempted: commands would be guesses.
 
 ## Contributing
 
@@ -130,7 +143,7 @@ Issues and pull requests are welcome. Before sending a change, run `build.cmd` a
 ## Notes
 
 - The protocol was inferred from observation, so the byte meanings are a best reading, not official.
-- Only the 2.4G receiver is supported. Over Bluetooth this mouse doesn't expose the standard battery service.
+- Only the 2.4G receiver is supported. Over Bluetooth this mouse has no standard battery service (checked on 28 Nov), so the tray can't read it there.
 - Not affiliated with AJAZZ.
 
 ## License
