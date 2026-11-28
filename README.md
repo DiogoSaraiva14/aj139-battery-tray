@@ -22,7 +22,7 @@ The vendor software has no tray mode and no battery percentage, and the USB prot
 - **Tray icon with the battery %.** The colour runs from green to yellow to red as the battery drains, with separate shades for light and dark taskbars.
 - **Details panel.** Click the icon for a Windows 11-style panel with the battery, last update, an estimate of time left, and the DPI stages with the active one highlighted.
 - **Live DPI.** The active stage updates when you press the DPI button on the mouse.
-- **Charging indicator.** A lightning bolt replaces the number while the cable is connected, and the panel says "Charging". A sound and a "Fully charged" notification fire once, after 3 charging reports in a row at 100 (on the cable the reading reaches 100 a few minutes before it settles). After unplugging, the level starts fresh from the next reading.
+- **Charging indicator.** A lightning bolt replaces the number while the cable is connected, and the panel says "Charging". A sound and a Windows notification ("Fully charged") fire once, after 3 charging reports in a row at 100 (on the cable the reading reaches 100 a few minutes before it settles). The notification stays in the notification centre until you clear it. To receive it the app creates a Start Menu shortcut named "AJ139 Battery Tray", which Windows requires before it accepts toasts from a desktop exe; delete the shortcut to remove it. After unplugging, the level starts fresh from the next reading.
 - **Stable readings.** The mouse reports battery in coarse steps with load dips; the app filters these so the number doesn't jump around (see [Battery display](#battery-display)).
 - **Read-only.** It only listens to the receiver and never writes to the mouse.
 - **Lightweight.** One ~26 KB exe, ~0% CPU and ~34 MB RAM when idle. The icon appears only while the receiver is plugged in.
@@ -47,6 +47,7 @@ To start it with Windows, put a shortcut to `AJ139Tray.exe` in `shell:startup`, 
 | `--selftest` | Runs the protocol parser against real captured packets (exit code 0 = OK) |
 | `--watch [sec]` | Prints live readings to the console |
 | `--preview <dir>` | Renders the icon and panel to PNG files |
+| `--toast` | Sends a test notification (and creates the Start Menu shortcut) |
 
 ## How it works
 
