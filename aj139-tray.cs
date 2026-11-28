@@ -81,10 +81,12 @@ static class AjBattery {
         // while charging the reading is the charger-lifted voltage (0 -> 84 in 26 s, then flat 88-90 for 30 min), not a
         // state of charge: keep it out of the history and the shown level
         chgRun++; Charging = true;
-        if (raw >= 100 && !fullNotified) { fullNotified = fullPending = true; Log("charge reached 100"); }   // once per charge
+        // 28 Nov log: first 100 at 12:08, then 96/100/98/100 until steady from 12:14, so wait for FullReports in a row
+        fullRun = raw >= 100 ? fullRun + 1 : 0;
+        if (fullRun >= FullReports && !fullNotified) { fullNotified = fullPending = true; Log("charge reached 100"); }   // once per charge
       } else {
         // unplugged after a real charge (not a one-report cable touch): start a fresh discharge from this reading
-        if (Charging) { Charging = false; fullNotified = false; if (chgRun >= 3) { hist.Clear(); Level = -1; } chgRun = 0; }
+        if (Charging) { Charging = false; fullNotified = false; fullRun = 0; if (chgRun >= 3) { hist.Clear(); Level = -1; } chgRun = 0; }
         if (Level >= 0 && raw >= Level + ChargeJump) hist.Clear();   // charged: new discharge starts here
         hist.Add(new KeyValuePair<DateTime, int>(now, raw));
         if (hist.Count > MaxHist) hist.RemoveAt(0);
@@ -104,9 +106,11 @@ static class AjBattery {
 
   // "charging reached 100" is reported once per charge; the tray polls TakeFull() to show the notification
   static bool fullNotified, fullPending;
+  static int fullRun;                      // consecutive charging reports at 100
+  const int FullReports = 3;
   public static bool TakeFull() { lock (lk) { bool f = fullPending; fullPending = false; return f; } }
 
-  public static void ResetForTest() { lock (lk) { hist.Clear(); Level = -1; Charging = false; chgRun = 0; fullNotified = fullPending = false; } }
+  public static void ResetForTest() { lock (lk) { hist.Clear(); Level = -1; Charging = false; chgRun = 0; fullNotified = fullPending = false; fullRun = 0; } }
 
   // %/hour from a least-squares line over the readings since the last charge; -1 until 2 h of data
   // (the plateaus make anything shorter meaningless)
@@ -557,7 +561,11 @@ sealed class TrayContext : ApplicationContext {
     bool present = AjBattery.ReceiverPresent;   // show the icon only while the AJAZZ receiver is plugged in
     if (tray.Visible != present) { tray.Visible = present; if (!present && fly.Visible) fly.Hide(); }
     if (!present) return;
-    if (AjBattery.TakeFull()) tray.ShowBalloonTip(10000, "AJ139 V2 MC", "Fully charged - you can unplug the mouse.", ToolTipIcon.Info);
+    if (AjBattery.TakeFull()) {
+      // the 12:08 balloon on 28 Nov was recorded by Windows but never shown (a test balloon later was), so also play a sound
+      System.Media.SystemSounds.Asterisk.Play();
+      tray.ShowBalloonTip(10000, "AJ139 V2 MC", "Fully charged - you can unplug the mouse.", ToolTipIcon.Info);
+    }
     State st = State.Now();
     string key = st.Level + "|" + st.Stale + "|" + st.Charging + "|" + Theme.Light + "|" + Theme.Fg.ToArgb();
     if (key != shownKey) {
@@ -687,14 +695,18 @@ static class Program {
     foreach (int r in new[] { 84, 89, 88, 90 }) AjBattery.OnLevel(r, t0.AddMinutes(r), true);
     ok &= AjBattery.Charging && AjBattery.Level == 8 && AjBattery.Raw == 90;
     AjBattery.OnLevel(100, t0.AddMinutes(200)); ok &= !AjBattery.Charging && AjBattery.Level == 100;
-    // full-charge notification: fires once when a charging report reads 100, again only after an unplug and a new charge
+    // full-charge notification: fires once after 3 charging reports in a row at 100 (the 28 Nov charge bounced 100/96/100/98/100
+    // before settling), again only after an unplug and a new charge
     AjBattery.ResetForTest();
     AjBattery.OnLevel(8, t0);
-    foreach (int r in new[] { 84, 90, 99 }) AjBattery.OnLevel(r, t0.AddMinutes(r), true);
-    ok &= !AjBattery.TakeFull();
-    AjBattery.OnLevel(100, t0.AddMinutes(100), true); AjBattery.OnLevel(100, t0.AddMinutes(101), true);
-    ok &= AjBattery.TakeFull() && !AjBattery.TakeFull();
-    AjBattery.OnLevel(95, t0.AddMinutes(200)); AjBattery.OnLevel(100, t0.AddMinutes(300), true);
+    int tm = 0;
+    foreach (int r in new[] { 93, 97, 91, 95, 96, 100, 96, 100, 98, 100, 100 }) AjBattery.OnLevel(r, t0.AddMinutes(++tm), true);
+    ok &= !AjBattery.TakeFull();                                                        // bouncing, and only 2 in a row so far
+    AjBattery.OnLevel(100, t0.AddMinutes(++tm), true);
+    ok &= AjBattery.TakeFull() && !AjBattery.TakeFull();                                // third in a row: once
+    AjBattery.OnLevel(100, t0.AddMinutes(++tm), true); ok &= !AjBattery.TakeFull();       // steady 100 does not repeat it
+    AjBattery.OnLevel(95, t0.AddMinutes(200));                                          // unplugged
+    for (int i = 0; i < 3; i++) AjBattery.OnLevel(100, t0.AddMinutes(300 + i), true);
     ok &= AjBattery.TakeFull();
     // a one-report cable touch (14:15:50 on 27 Nov) must not reset the history
     AjBattery.ResetForTest();
