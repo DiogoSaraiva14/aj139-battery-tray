@@ -81,10 +81,12 @@ static class AjBattery {
         // while charging the reading is the charger-lifted voltage (0 -> 84 in 26 s, then flat 88-90 for 30 min), not a
         // state of charge: keep it out of the history and the shown level
         chgRun++; Charging = true;
-        if (raw >= 100 && !fullNotified) { fullNotified = fullPending = true; Log("charge reached 100"); }   // once per charge
+        // 28 Nov log: first 100 at 12:08, then 96/100/98/100 until steady from 12:14, so wait for FullReports in a row
+        fullRun = raw >= 100 ? fullRun + 1 : 0;
+        if (fullRun >= FullReports && !fullNotified) { fullNotified = fullPending = true; Log("charge reached 100"); }   // once per charge
       } else {
         // unplugged after a real charge (not a one-report cable touch): start a fresh discharge from this reading
-        if (Charging) { Charging = false; fullNotified = false; if (chgRun >= 3) { hist.Clear(); Level = -1; } chgRun = 0; }
+        if (Charging) { Charging = false; fullNotified = false; fullRun = 0; if (chgRun >= 3) { hist.Clear(); Level = -1; } chgRun = 0; }
         if (Level >= 0 && raw >= Level + ChargeJump) hist.Clear();   // charged: new discharge starts here
         hist.Add(new KeyValuePair<DateTime, int>(now, raw));
         if (hist.Count > MaxHist) hist.RemoveAt(0);
@@ -104,9 +106,11 @@ static class AjBattery {
 
   // "charging reached 100" is reported once per charge; the tray polls TakeFull() to show the notification
   static bool fullNotified, fullPending;
+  static int fullRun;                      // consecutive charging reports at 100
+  const int FullReports = 3;
   public static bool TakeFull() { lock (lk) { bool f = fullPending; fullPending = false; return f; } }
 
-  public static void ResetForTest() { lock (lk) { hist.Clear(); Level = -1; Charging = false; chgRun = 0; fullNotified = fullPending = false; } }
+  public static void ResetForTest() { lock (lk) { hist.Clear(); Level = -1; Charging = false; chgRun = 0; fullNotified = fullPending = false; fullRun = 0; } }
 
   // %/hour from a least-squares line over the readings since the last charge; -1 until 2 h of data
   // (the plateaus make anything shorter meaningless)
@@ -557,7 +561,13 @@ sealed class TrayContext : ApplicationContext {
     bool present = AjBattery.ReceiverPresent;   // show the icon only while the AJAZZ receiver is plugged in
     if (tray.Visible != present) { tray.Visible = present; if (!present && fly.Visible) fly.Hide(); }
     if (!present) return;
-    if (AjBattery.TakeFull()) tray.ShowBalloonTip(10000, "AJ139 V2 MC", "Fully charged - you can unplug the mouse.", ToolTipIcon.Info);
+    if (AjBattery.TakeFull()) {
+      // the 12:08 balloon on 28 Nov was recorded by Windows but never shown, so also play a sound; the toast stays in
+      // the notification centre until cleared, and the balloon is only the fallback if a toast can't be sent
+      System.Media.SystemSounds.Asterisk.Play();
+      if (!Toaster.Show("AJ139 V2 MC", "Fully charged - you can unplug the mouse."))
+        tray.ShowBalloonTip(10000, "AJ139 V2 MC", "Fully charged - you can unplug the mouse.", ToolTipIcon.Info);
+    }
     State st = State.Now();
     string key = st.Level + "|" + st.Stale + "|" + st.Charging + "|" + Theme.Light + "|" + Theme.Fg.ToArgb();
     if (key != shownKey) {
@@ -589,10 +599,72 @@ sealed class TrayContext : ApplicationContext {
 // ---------------------------------------------------------------------------------------------
 // Entry point, self-test, preview
 // ---------------------------------------------------------------------------------------------
+// Windows toast that stays in the notification centre until cleared (like WhatsApp or Vantage). Windows only accepts
+// toasts from a desktop exe that has a Start Menu shortcut carrying its AppUserModelID, so Register() writes one.
+// The WinRT types are loaded by name, so the plain .NET 4 compiler needs no SDK. A balloon tip is the fallback.
+static class Toaster {
+  const string Aumid = "AJ139BatteryTray";
+
+  [ComImport, Guid("00021401-0000-0000-C000-000000000046")] class CShellLink {}
+  [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IShellLinkW {
+    void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder f, int c, IntPtr fd, uint fl); void GetIDList(out IntPtr p); void SetIDList(IntPtr p);
+    void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder f, int c); void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string d);
+    void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder d, int c); void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string d);
+    void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder a, int c); void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string a);
+    void GetHotkey(out short h); void SetHotkey(short h); void GetShowCmd(out int s); void SetShowCmd(int s);
+    void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder p, int c, out int i); void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string p, int i);
+    void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string p, uint r); void Resolve(IntPtr h, uint f); void SetPath([MarshalAs(UnmanagedType.LPWStr)] string p);
+  }
+  [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IPropertyStore { void GetCount(out uint c); void GetAt(uint i, out PropKey k); void GetValue(ref PropKey k, out PropVar v); void SetValue(ref PropKey k, ref PropVar v); void Commit(); }
+  [StructLayout(LayoutKind.Sequential, Pack = 4)] struct PropKey { public Guid fmtid; public uint pid; }
+  [StructLayout(LayoutKind.Explicit)] struct PropVar { [FieldOffset(0)] public ushort vt; [FieldOffset(8)] public IntPtr p; }
+  [DllImport("ole32.dll")] static extern int PropVariantClear(ref PropVar v);
+  [DllImport("shell32.dll")] static extern int SetCurrentProcessExplicitAppUserModelID([MarshalAs(UnmanagedType.LPWStr)] string id);
+
+  public static void Register() {
+    try {
+      SetCurrentProcessExplicitAppUserModelID(Aumid);
+      string lnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "AJ139 Battery Tray.lnk");
+      IShellLinkW l = (IShellLinkW)new CShellLink();
+      string exe = Application.ExecutablePath;
+      l.SetPath(exe); l.SetWorkingDirectory(Path.GetDirectoryName(exe));
+      IPropertyStore ps = (IPropertyStore)l;
+      PropKey k = new PropKey { fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), pid = 5 };   // System.AppUserModel.ID
+      PropVar v = new PropVar { vt = 31, p = Marshal.StringToCoTaskMemUni(Aumid) };                    // VT_LPWSTR
+      ps.SetValue(ref k, ref v); ps.Commit(); PropVariantClear(ref v);
+      ((System.Runtime.InteropServices.ComTypes.IPersistFile)l).Save(lnk, true);
+    } catch (Exception ex) { AjBattery.Log("toast register failed: " + ex.GetBaseException().Message); }
+  }
+
+  static Type Rt(string name, string asm) { return Type.GetType(name + ", " + asm + ", ContentType=WindowsRuntime"); }
+
+  public static bool Show(string title, string text) {
+    try {
+      Type mgr = Rt("Windows.UI.Notifications.ToastNotificationManager", "Windows.UI.Notifications");
+      Type notifierT = Rt("Windows.UI.Notifications.ToastNotifier", "Windows.UI.Notifications");
+      Type toastT = Rt("Windows.UI.Notifications.ToastNotification", "Windows.UI.Notifications");
+      Type xmlT = Rt("Windows.Data.Xml.Dom.XmlDocument", "Windows.Data.Xml.Dom.XmlDocument");
+      if (mgr == null || notifierT == null || toastT == null || xmlT == null) return false;
+      // silent: the tray plays its own sound, so a hidden banner is still heard
+      string xml = "<toast><visual><binding template=\"ToastGeneric\"><text>" + System.Security.SecurityElement.Escape(title) + "</text><text>" +
+                   System.Security.SecurityElement.Escape(text) + "</text></binding></visual><audio silent=\"true\"/></toast>";
+      object doc = Activator.CreateInstance(xmlT);
+      xmlT.GetMethod("LoadXml", new[] { typeof(string) }).Invoke(doc, new object[] { xml });
+      object toast = Activator.CreateInstance(toastT, doc);
+      object notifier = mgr.GetMethod("CreateToastNotifier", new[] { typeof(string) }).Invoke(null, new object[] { Aumid });
+      notifierT.GetMethod("Show").Invoke(notifier, new[] { toast });
+      return true;
+    } catch (Exception ex) { AjBattery.Log("toast failed: " + ex.GetBaseException().Message); return false; }
+  }
+}
+
 static class Program {
   [STAThread]
   static int Main(string[] args) {
     if (args.Length > 0 && args[0] == "--selftest") return SelfTest();
+    if (args.Length > 0 && args[0] == "--toast") { Toaster.Register(); return Toaster.Show("AJ139 V2 MC", "Test notification") ? 0 : 1; }
     if (args.Length > 0 && args[0] == "--watch") return Watch(args.Length > 1 ? int.Parse(args[1]) : 120);
     Native.SetProcessDPIAware();
     float scale;
@@ -608,6 +680,7 @@ static class Program {
       AjBattery.LogFile = Path.Combine(dir, "log.txt");
       AjBattery.LoadDpiCache();
       AjBattery.Log("started");
+      Toaster.Register();
       // record why the app ends, so a silent exit leaves a trace in log.txt
       AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e) { AjBattery.Log("crash: " + e.ExceptionObject); };
       Application.ThreadException += delegate(object s, ThreadExceptionEventArgs e) { AjBattery.Log("ui error: " + e.Exception); };
@@ -687,14 +760,18 @@ static class Program {
     foreach (int r in new[] { 84, 89, 88, 90 }) AjBattery.OnLevel(r, t0.AddMinutes(r), true);
     ok &= AjBattery.Charging && AjBattery.Level == 8 && AjBattery.Raw == 90;
     AjBattery.OnLevel(100, t0.AddMinutes(200)); ok &= !AjBattery.Charging && AjBattery.Level == 100;
-    // full-charge notification: fires once when a charging report reads 100, again only after an unplug and a new charge
+    // full-charge notification: fires once after 3 charging reports in a row at 100 (the 28 Nov charge bounced 100/96/100/98/100
+    // before settling), again only after an unplug and a new charge
     AjBattery.ResetForTest();
     AjBattery.OnLevel(8, t0);
-    foreach (int r in new[] { 84, 90, 99 }) AjBattery.OnLevel(r, t0.AddMinutes(r), true);
-    ok &= !AjBattery.TakeFull();
-    AjBattery.OnLevel(100, t0.AddMinutes(100), true); AjBattery.OnLevel(100, t0.AddMinutes(101), true);
-    ok &= AjBattery.TakeFull() && !AjBattery.TakeFull();
-    AjBattery.OnLevel(95, t0.AddMinutes(200)); AjBattery.OnLevel(100, t0.AddMinutes(300), true);
+    int tm = 0;
+    foreach (int r in new[] { 93, 97, 91, 95, 96, 100, 96, 100, 98, 100, 100 }) AjBattery.OnLevel(r, t0.AddMinutes(++tm), true);
+    ok &= !AjBattery.TakeFull();                                                        // bouncing, and only 2 in a row so far
+    AjBattery.OnLevel(100, t0.AddMinutes(++tm), true);
+    ok &= AjBattery.TakeFull() && !AjBattery.TakeFull();                                // third in a row: once
+    AjBattery.OnLevel(100, t0.AddMinutes(++tm), true); ok &= !AjBattery.TakeFull();       // steady 100 does not repeat it
+    AjBattery.OnLevel(95, t0.AddMinutes(200));                                          // unplugged
+    for (int i = 0; i < 3; i++) AjBattery.OnLevel(100, t0.AddMinutes(300 + i), true);
     ok &= AjBattery.TakeFull();
     // a one-report cable touch (14:15:50 on 27 Nov) must not reset the history
     AjBattery.ResetForTest();
