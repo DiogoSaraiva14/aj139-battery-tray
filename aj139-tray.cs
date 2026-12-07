@@ -69,7 +69,8 @@ static class AjBattery {
   static int chgRun;                       // consecutive reports with the cable flag set
   // near empty the dips are real voltage sag, not load noise, and max-of-12 stayed at 7% on a mouse that died
   // (raw 2-8 for 15 h): below this use the median of the last few reports instead
-  const int LowZone = 15, LowWindow = 5;
+  // (2nd discharge: with the limit at 15 the display sat at 18 for ~8 min while raw read 10-15, so it is 20)
+  const int LowZone = 20, LowWindow = 5;
 
   static int Median(int count) {
     int[] v = new int[count];
@@ -114,16 +115,21 @@ static class AjBattery {
 
   public static void ResetForTest() { lock (lk) { hist.Clear(); Level = -1; Charging = false; chgRun = 0; fullNotified = fullPending = false; fullRun = 0; } }
 
-  // %/hour from a least-squares line over the readings since the last charge; -1 until 2 h of data
-  // (the plateaus make anything shorter meaningless)
+  // %/hour of USE from a least-squares line over the readings since the last charge; -1 until 2 h of use
+  // (the plateaus make anything shorter meaningless). The mouse only reports while awake, and the 2nd full discharge
+  // (9 days on the clock, ~21 h of reports) showed gaps of 13-47 h with the level flat, so a gap over IdleGap counts
+  // as no time: fitting over wall-clock time said -0.35 %/h (~285 h left) when the real rate was ~4.6 %/h of use.
+  static readonly TimeSpan IdleGap = TimeSpan.FromMinutes(30);
   public static double DrainPerHour() {
     lock (lk) {
       int n = hist.Count;
-      if (n < 10 || (hist[n - 1].Key - hist[0].Key).TotalHours < 2) return -1;
-      DateTime t0 = hist[0].Key; double sx = 0, sy = 0, sxx = 0, sxy = 0;
-      foreach (KeyValuePair<DateTime, int> p in hist) {
-        double x = (p.Key - t0).TotalHours; sx += x; sy += p.Value; sxx += x * x; sxy += x * p.Value;
+      if (n < 10) return -1;
+      double x = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+      for (int i = 0; i < n; i++) {
+        if (i > 0) { TimeSpan g = hist[i].Key - hist[i - 1].Key; if (g <= IdleGap) x += g.TotalHours; }
+        sx += x; sy += hist[i].Value; sxx += x * x; sxy += x * hist[i].Value;
       }
+      if (x < 2) return -1;
       double slope = (n * sxy - sx * sy) / (n * sxx - sx * sx);
       return slope < 0 ? -slope : -1;
     }
@@ -166,12 +172,22 @@ static class AjBattery {
   // small rolling log next to the exe, for diagnosing things that happen mid-game
   public static string LogFile;
   static readonly object logLock = new object();
+  // Rolled logs are kept (LogKeep of them): a discharge takes ~9 days and 200 KB fills in ~2, and the old single
+  // log.txt.old was overwritten by the next roll, which would have lost the first discharge.
+  const int LogBytes = 200000, LogKeep = 5;
+  static void RollLog() {
+    string dir = Path.GetDirectoryName(LogFile);
+    File.Move(LogFile, Path.Combine(dir, "log-" + DateTime.Now.ToString("yyyyMMdd-HHmmssfff") + ".txt"));
+    string[] rolled = Directory.GetFiles(dir, "log-*.txt"); Array.Sort(rolled, StringComparer.Ordinal);   // names sort by date
+    for (int i = 0; i < rolled.Length - LogKeep; i++) File.Delete(rolled[i]);
+  }
+
   public static void Log(string msg) {
     if (LogFile == null) return;
     try {
       lock (logLock) {
         FileInfo fi = new FileInfo(LogFile);
-        if (fi.Exists && fi.Length > 200000) { File.Copy(LogFile, LogFile + ".old", true); File.Delete(LogFile); }
+        if (fi.Exists && fi.Length > LogBytes) RollLog();
         File.AppendAllText(LogFile, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss ") + msg + "\r\n");
       }
     } catch (Exception) { }
@@ -438,8 +454,8 @@ sealed class Painter : IDisposable {
       // details
       string l1 = st.Level >= 0 || st.Charging ? "Updated " + st.Last.ToString("HH:mm:ss") + Dot + Ago(st.Last) : "The mouse reports about once a minute";
       string l2 = st.Charging ? "Cable connected - the % isn't reliable while charging" : st.Stale ? "No battery update for " + (int)(DateTime.Now - st.Last).TotalMinutes + " min - mouse asleep or off?"
-                : st.Drain > 0 ? "About " + Hours(st.Level / st.Drain) + " left" + Dot + "-" + st.Drain.ToString("0.0") + "%/h"
-                : st.Level >= 0 ? "Time left: estimating (needs 2 h since the last charge)" : "";
+                : st.Drain > 0 ? "About " + Hours(st.Level / st.Drain) + " of use left" + Dot + "-" + st.Drain.ToString("0.0") + "%/h"
+                : st.Level >= 0 ? "Time left: estimating (needs 2 h of use since the last charge)" : "";
       g.DrawString(l1, fSmall, sub, pad, Px(122));
       g.DrawString(l2, fSmall, sub, pad, Px(144));
 
@@ -749,6 +765,22 @@ static class Program {
     double d = AjBattery.DrainPerHour(); ok &= d > 1.7 && d < 2.3;
     AjBattery.OnLevel(100, t0.AddMinutes(200));                                         // charged (+10): reset
     ok &= AjBattery.Level == 100 && AjBattery.DrainPerHour() == -1;
+    // drain is fitted over time of use: a 40 h idle gap in the middle must not dilute the 2 %/h rate
+    AjBattery.ResetForTest();
+    for (int m = 0; m <= 180; m += 10) AjBattery.OnLevel(90 - m / 30, t0.AddMinutes(m + (m > 90 ? 2400 : 0)));
+    d = AjBattery.DrainPerHour(); ok &= d > 1.7 && d < 2.3;
+    // 2nd discharge, 7 Dec 16:30-17:00: raw fell 18 -> 10-15 and the display must follow below 20, not sit at 18
+    AjBattery.ResetForTest();
+    int lm = 0;
+    foreach (int r in new[] { 18, 18, 17, 17, 15, 15, 14, 12, 12, 13, 12, 10, 12, 14, 10, 12 }) AjBattery.OnLevel(r, t0.AddMinutes(lm++));
+    ok &= AjBattery.Level <= 13;
+    // rolled logs: kept up to LogKeep, newest first, and the live log keeps going
+    string ld = Path.Combine(Path.GetTempPath(), "aj139-logtest-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(ld); AjBattery.LogFile = Path.Combine(ld, "log.txt");
+    string big = new string('x', 1000);
+    for (int i = 0; i < 1500; i++) AjBattery.Log(big);   // ~1.5 MB = 7 rolls of 200 KB
+    ok &= Directory.GetFiles(ld, "log-*.txt").Length == 5 && File.Exists(AjBattery.LogFile) && new FileInfo(AjBattery.LogFile).Length <= 205000;
+    AjBattery.LogFile = null; Directory.Delete(ld, true);
     // charging flag: [11] of a battery frame (28 Nov: 0 -> 1 when the dead mouse was plugged in)
     ok &= AjBattery.ParseCharging(B(0, 0xAA, 0xFA, 0xAE, 0x5A, 0x38, 1, 1, 1, 0xD0, 0x5A, 0x01), 12) == 1;
     ok &= AjBattery.ParseCharging(B(0, 0xAA, 0xFA, 0xAE, 0x2F, 0x38, 1, 1, 1, 0xD0, 0x24, 0x00), 12) == 0;
