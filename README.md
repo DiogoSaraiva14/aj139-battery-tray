@@ -22,7 +22,7 @@ The vendor software has no tray mode and no battery percentage, and the USB prot
 - **Tray icon with the battery %.** The colour runs from green to yellow to red as the battery drains, with separate shades for light and dark taskbars.
 - **Details panel.** Click the icon for a Windows 11-style panel with the battery, last update, an estimate of time left, and the DPI stages with the active one highlighted.
 - **Live DPI.** The active stage updates when you press the DPI button on the mouse.
-- **Charging indicator.** A lightning bolt replaces the number while the cable is connected, and the panel says "Charging". A sound and a Windows notification ("Fully charged") fire once, after 3 charging reports in a row at 100 (on the cable the reading reaches 100 a few minutes before it settles). The notification stays in the notification centre until you clear it. To receive it the app creates a Start Menu shortcut named "AJ139 Battery Tray", which Windows requires before it accepts toasts from a desktop exe; delete the shortcut to remove it. After unplugging, the level starts fresh from the next reading.
+- **Charging indicator.** A lightning bolt replaces the number while the cable is connected, and the panel says "Charging". A sound and a Windows notification ("Fully charged") fire once, after 3 charging reports in a row at 100 (on the cable the reading reaches 100 a few minutes before it settles). The notification stays in the notification centre until you clear it. To receive it the app creates a Start Menu shortcut named "AJ139 Battery Tray", which Windows requires before it accepts toasts from a desktop exe; the app recreates the shortcut at each start, so delete it only after you stop using the app. The alert needs the receiver plugged in and the PC awake while the charge finishes. After unplugging, the level starts fresh from the next reading.
 - **Stable readings.** The mouse reports battery in coarse steps with load dips; the app filters these so the number doesn't jump around (see [Battery display](#battery-display)).
 - **Read-only.** It only listens to the receiver and never writes to the mouse.
 - **Lightweight.** One ~39 KB exe, ~0% CPU and ~40 MB RAM when idle. The icon appears only while the receiver is plugged in.
@@ -44,7 +44,7 @@ build.cmd
 AJ139Tray.exe
 ```
 
-To start it with Windows, put a shortcut to `AJ139Tray.exe` in `shell:startup`, or create a Task Scheduler task with an "At log on" trigger. Keep the exe in a folder you can write to: it stores `log.txt` and `dpi.txt` next to itself.
+To start it with Windows, put a shortcut to `AJ139Tray.exe` in `shell:startup`, or create a Task Scheduler task with an "At log on" trigger (in the task, turn off "Stop the task if it runs longer than 3 days" and the two battery-power conditions, which are on by default). Keep the exe in a folder you can write to: it stores `log.txt` and `dpi.txt` next to itself.
 
 | Option | What it does |
 |---|---|
@@ -72,7 +72,7 @@ The byte meanings come from watching how values change:
 - **DPI button:** the stage number cycles 5 → 6 → 1 → 2 as you press it.
 - **DPI settings:** the uint16 values read as 400 / 900 / 1200 / 1600 / 2400 / 3200, which match the vendor app.
 - **Charging:** byte 11 went from `00` to `01` the moment the dead mouse was plugged in, and the reports kept coming over the dongle. While it is `01` the % is not a state of charge: it jumped from 0 to 84 in 26 s and then sat at 88–90 for over 30 minutes.
-- **Wake-up placeholder:** after the mouse has been idle, it sends the DPI frame without any button press, followed by a battery frame whose byte 10 is always `0x50` (80), whatever the real level (120 of 120 in the logs, true level 100% down to 34%). The app drops an 80 that arrives within 2 s of a DPI frame. Otherwise the +10 charge rule would take it for a charge and show ~80% for the next 12 reports.
+- **Wake-up placeholder:** after the mouse has been idle, it sends the DPI frame without any button press, followed by a battery frame whose byte 10 is always `0x50` (80), whatever the real level (120 of 120 in the logs, true level 100% down to 34%). The app drops an 80 that arrives within 2 s of a DPI frame. The DPI frame is sometimes missed, so the app also holds back an 80 that is the very first reading, and needs two reports to accept a jump.
 
 ## Battery display
 
@@ -86,15 +86,15 @@ A full day of raw logs (290 reports, 100% → 90% over about 5 hours) showed:
 So the app:
 
 - shows the **highest of the last 12 reports** (by count, so pauses don't matter), which removes the load dips;
-- **only lets the value go down** between charges. It goes up straight away on a jump of +10, or when all 12 recent reports are above it (a top-up);
-- estimates time left from a **straight-line fit over time of use** since the last charge, shown only after 2 hours of use and rounded to hours. Gaps over 30 minutes count as no time, because the mouse only reports while awake;
+- **only lets the value go down** between charges. It goes up after two reports in a row 10 or more above it, or when all 12 recent reports are above it (a top-up);
+- estimates time left from a **straight-line fit over time of use** since the last charge, shown only after 2 hours of use, rounded to hours and worded "up to": the drop gets faster below about 45%, so the line is optimistic. The history is rebuilt from the log after a restart. Gaps over 30 minutes count as no time, because the mouse only reports while awake;
 - below **20%** switches to the **median of the last 5 reports** instead of the maximum. Near empty the dips are real voltage sag: in a full discharge the raw value sat at 2–8 for about 15 hours while the max-of-12 rule kept showing 7%;
 - ignores readings while the **charging cable** is connected, and starts fresh from the first reading after a real charge;
 - shows the percentage as **approximate** (`~90%`).
 
 ### A full discharge (28 Nov to 7 Dec)
 
-100% to a dead mouse took about 1,290 reports, roughly **21–22 hours of use**, spread over 7 usage days (9 days on the clock). Gaps of 13–47 hours with the PC off or asleep left the level flat, so idle drain is negligible. The real rate was about **4.6% per hour of use**. Fitting over wall-clock time instead would have said about 0.35% per hour (~285 hours left), which is why the estimate now counts only time of use. At the very end the shown level read 2% when the raw value reached 0, against 7% before the low-battery rule.
+100% to a dead mouse took about 1,290 reports, roughly **27 hours of use** (gaps up to 30 minutes counted), spread over 7 usage days (9 days on the clock). Gaps of 13–47 hours with the PC off or asleep left the level flat, so idle drain is negligible. That is about **3.7% per hour of use**; two other full discharges, with the mouse left idle more, ran at about 2%. Fitting over wall-clock time instead would have said about 0.35% per hour (~285 hours left), which is why the estimate now counts only time of use. At the very end the shown level read 2% when the raw value reached 0, against 7% before the low-battery rule.
 
 Replaying the first logged day through the filter gives 100 → 97 → 93 → 90 (3 changes). The previous median-of-5 changed 37 times, 18 of them upward.
 
@@ -105,7 +105,7 @@ Replaying the first logged day through the filter gives 100 → 97 → 93 → 90
 | No tray icon | The receiver isn't plugged in, or isn't the 2.4G receiver (`VID A8A5`, `PID 2255`). Bluetooth isn't supported |
 | Icon shows `--` | The receiver is present but no report has arrived yet; the mouse sends one about once a minute |
 | Percentage looks stuck | Normal: the mouse reports in coarse steps and the app only moves down between charges |
-| Something looks wrong | Check `log.txt` next to the exe: it holds every raw status message, DPI change, read error, crash and power event. At 200 KB it rolls into a dated `log-<date>.txt`; the newest 5 are kept |
+| Something looks wrong | Check `log.txt` next to the exe: it holds every raw status message, DPI change, read error, crash and power event. At 200 KB it rolls into a dated `log-<date>.txt`; the newest 5 are kept. It shows when your PC was in use, so read an excerpt before posting it |
 | No "Fully charged" banner | Windows decides whether a new app shows banners. The notification still lands in the notification centre and a sound plays |
 
 ## Repository layout

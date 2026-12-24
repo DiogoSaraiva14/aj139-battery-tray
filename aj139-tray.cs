@@ -14,10 +14,14 @@ using System.Drawing.Text;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
+
+// load the DLLs we call from System32 only, never a copy planted next to the exe
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 
 // ---------------------------------------------------------------------------------------------
 // Protocol + reader
@@ -47,13 +51,13 @@ static class AjBattery {
   // readings since the last charge. A full day of logs showed coarse plateaus (100, 90, ...) with short
   // load dips of 3-20 points that recover on the next report, so the shown level is the highest of the last
   // 12 reports (count, not time, so gaps in reporting don't matter) and only goes down, except for a charge:
-  // a jump of +10, or all 12 recent reports above the shown level (a top-up). Drain is fitted over the discharge.
+  // two reports in a row 10 or more above it, or all 12 recent reports above it (a top-up). Drain is fitted over the discharge.
   static readonly List<KeyValuePair<DateTime, int>> hist = new List<KeyValuePair<DateTime, int>>();
   const int Window = 12, ChargeJump = 10, MaxHist = 3000;   // 3000 reports ~ 2 days
 
   // The mouse sends the DPI frame (also when it wakes from idle, with nobody pressing the button) and then a
   // status frame with [10] = 0x50 (80) whatever the real level is: 120 of 120 in the logs, true level 100..34.
-  // It is a placeholder, and the +10 charge rule would take it for a charge, so drop it.
+  // It is a placeholder, so drop it. The DPI frame is sometimes missed: OnLevel covers that too.
   public static bool IsWakePlaceholder(int raw, DateTime now, DateTime lastDpiFrame) {
     return raw == 80 && now >= lastDpiFrame && (now - lastDpiFrame).TotalSeconds <= 2;
   }
@@ -83,14 +87,19 @@ static class AjBattery {
       if (charging) {
         // while charging the reading is the charger-lifted voltage (0 -> 84 in 26 s, then flat 88-90 for 30 min), not a
         // state of charge: keep it out of the history and the shown level
-        chgRun++; Charging = true;
+        chgRun++; Charging = true; jumpRun = 0;
         // 28 Nov log: first 100 at 12:08, then 96/100/98/100 until steady from 12:14, so wait for FullReports in a row
         fullRun = raw >= 100 ? fullRun + 1 : 0;
         if (fullRun >= FullReports && !fullNotified) { fullNotified = fullPending = true; Log("charge reached 100"); }   // once per charge
       } else {
         // unplugged after a real charge (not a one-report cable touch): start a fresh discharge from this reading
         if (Charging) { Charging = false; fullNotified = false; fullRun = 0; if (chgRun >= 3) { hist.Clear(); Level = -1; } chgRun = 0; }
-        if (Level >= 0 && raw >= Level + ChargeJump) hist.Clear();   // charged: new discharge starts here
+        // a placeholder whose DPI frame was missed can be the very first reading (24 Dec: 80 shown for 48 min at 43%)
+        if (raw == 80 && hist.Count == 0 && !skipped80) { skipped80 = true; Log("battery raw " + raw + " held back"); return; }
+        // one report 10 above is noise or recovery (16 Dec: 26 -> 36 for one reading); two in a row is a charge
+        jumpRun = Level >= 0 && raw >= Level + ChargeJump ? jumpRun + 1 : 0;
+        if (jumpRun == 1) { Raw = raw; LastReport = now; Log("battery raw " + raw + " shown " + Level); return; }
+        if (jumpRun > 1) { hist.Clear(); jumpRun = 0; }              // charged: new discharge starts here
         hist.Add(new KeyValuePair<DateTime, int>(now, raw));
         if (hist.Count > MaxHist) hist.RemoveAt(0);
         int peak = -1, low = 101, k = Math.Min(Window, hist.Count);
@@ -111,14 +120,38 @@ static class AjBattery {
   static bool fullNotified, fullPending;
   static int fullRun;                      // consecutive charging reports at 100
   const int FullReports = 3;
+  static bool skipped80;
+  static int jumpRun;                      // consecutive reports ChargeJump or more above the shown level
   public static bool TakeFull() { lock (lk) { bool f = fullPending; fullPending = false; return f; } }
 
-  public static void ResetForTest() { lock (lk) { hist.Clear(); Level = -1; Charging = false; chgRun = 0; fullNotified = fullPending = false; fullRun = 0; } }
+  public static void ResetForTest() { lock (lk) { hist.Clear(); Level = -1; Charging = false; chgRun = 0; fullNotified = fullPending = false; fullRun = 0; skipped80 = false; jumpRun = 0; } }
+
+  // rebuild the discharge history from our own log, so a restart (the PC restarts almost daily) keeps the time-left
+  // estimate and the shown level, and does not repeat the full-charge alert
+  public static void Replay(string logFile) {
+    muted = true;
+    try {
+      List<string> files = RolledLogs(Path.GetDirectoryName(logFile));
+      if (files.Count > 1) files.RemoveRange(0, files.Count - 1);
+      files.Add(logFile);
+      foreach (string f in files) {
+        if (!File.Exists(f)) continue;
+        foreach (string line in File.ReadAllLines(f)) {
+          Match m = Regex.Match(line, @"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) battery raw (\d{1,3}) (?:shown -?\d+( charging)?|held back)$");
+          DateTime t;
+          if (m.Success && DateTime.TryParseExact(m.Groups[1].Value, "yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture, DateTimeStyles.None, out t))
+            OnLevel(int.Parse(m.Groups[2].Value), t, m.Groups[3].Success);
+        }
+      }
+    } catch (Exception) { }   // no history is fine
+    finally { muted = false; TakeFull(); }
+  }
 
   // %/hour of USE from a least-squares line over the readings since the last charge; -1 until 2 h of use
   // (the plateaus make anything shorter meaningless). The mouse only reports while awake, and the 2nd full discharge
   // (9 days on the clock, ~21 h of reports) showed gaps of 13-47 h with the level flat, so a gap over IdleGap counts
-  // as no time: fitting over wall-clock time said -0.35 %/h (~285 h left) when the real rate was ~4.6 %/h of use.
+  // as no time: fitting over wall-clock time said -0.35 %/h (~285 h left) when the measured discharges ran at
+  // 2-4 %/h of use. The drop gets faster below ~45%, so a straight line is optimistic: the panel says "up to".
   static readonly TimeSpan IdleGap = TimeSpan.FromMinutes(30);
   public static double DrainPerHour() {
     lock (lk) {
@@ -126,7 +159,7 @@ static class AjBattery {
       if (n < 10) return -1;
       double x = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
       for (int i = 0; i < n; i++) {
-        if (i > 0) { TimeSpan g = hist[i].Key - hist[i - 1].Key; if (g <= IdleGap) x += g.TotalHours; }
+        if (i > 0) { TimeSpan g = hist[i].Key - hist[i - 1].Key; if (g > TimeSpan.Zero && g <= IdleGap) x += g.TotalHours; }
         sx += x; sy += hist[i].Value; sxx += x * x; sxy += x * hist[i].Value;
       }
       if (x < 2) return -1;
@@ -164,8 +197,9 @@ static class AjBattery {
   }
 
   public static void OnDpiEvent(int active, DateTime when) {
-    lock (lk) { DpiActive = active; DpiChanged = when; }
-    SaveDpiCache();
+    bool changed;
+    lock (lk) { changed = DpiActive != active; DpiActive = active; DpiChanged = when; }
+    if (changed) SaveDpiCache();   // the frame also arrives on every wake: don't rewrite the file each time
     Log("dpi button -> stage " + (active + 1));
   }
 
@@ -178,14 +212,28 @@ static class AjBattery {
   static void RollLog() {
     string dir = Path.GetDirectoryName(LogFile);
     File.Move(LogFile, Path.Combine(dir, "log-" + DateTime.Now.ToString("yyyyMMdd-HHmmssfff") + ".txt"));
-    string[] rolled = Directory.GetFiles(dir, "log-*.txt"); Array.Sort(rolled, StringComparer.Ordinal);   // names sort by date
-    for (int i = 0; i < rolled.Length - LogKeep; i++) File.Delete(rolled[i]);
+    List<string> rolled = RolledLogs(dir);
+    for (int i = 0; i < rolled.Count - LogKeep; i++) File.Delete(rolled[i]);
   }
 
+  // only names we generate, so a user's own log-something.txt is never deleted; oldest first
+  static List<string> RolledLogs(string dir) {
+    List<string> l = new List<string>(Directory.GetFiles(dir, "log-*.txt"));
+    l.RemoveAll(f => !Regex.IsMatch(Path.GetFileName(f), @"^log-\d{8}-\d{9}\.txt$"));
+    l.Sort(StringComparer.Ordinal);
+    return l;
+  }
+
+  static bool muted;           // true while replaying old lines
+  static string lastMsg;
+
   public static void Log(string msg) {
-    if (LogFile == null) return;
+    if (LogFile == null || muted) return;
     try {
       lock (logLock) {
+        // a fault that repeats every second would push all the kept logs out within hours; frames and readings are data
+        if (msg == lastMsg && !msg.StartsWith("FA ") && !msg.StartsWith("battery ")) return;
+        lastMsg = msg;
         FileInfo fi = new FileInfo(LogFile);
         if (fi.Exists && fi.Length > LogBytes) RollLog();
         File.AppendAllText(LogFile, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss ") + msg + "\r\n");
@@ -195,14 +243,19 @@ static class AjBattery {
 
   static void SaveDpiCache() {
     if (DpiCacheFile == null) return;
-    try { lock (lk) File.WriteAllText(DpiCacheFile, DpiRead.ToString("o") + "|" + DpiActive + "|" + string.Join(",", DpiStages)); }
-    catch (Exception) { }
+    try {
+      lock (lk) {   // write aside and swap, so a power cut can't leave a half-written file
+        string tmp = DpiCacheFile + ".tmp";
+        File.WriteAllText(tmp, DpiRead.ToString("o") + "|" + DpiActive + "|" + string.Join(",", DpiStages));
+        if (File.Exists(DpiCacheFile)) File.Replace(tmp, DpiCacheFile, null); else File.Move(tmp, DpiCacheFile);
+      }
+    } catch (Exception) { }
   }
 
   public static void LoadDpiCache() {
     try {
       string[] p = File.ReadAllText(DpiCacheFile).Split('|');
-      int[] st = Array.ConvertAll(p[2].Split(','), int.Parse);
+      int[] st = p[2].Length == 0 ? new int[0] : Array.ConvertAll(p[2].Split(','), int.Parse);
       lock (lk) { DpiRead = DateTime.Parse(p[0], null, DateTimeStyles.RoundtripKind); DpiActive = int.Parse(p[1]); DpiStages = st; }
     } catch (Exception) { }   // no cache yet
   }
@@ -223,21 +276,24 @@ static class AjBattery {
 
   static void Loop() {
     byte[] b = new byte[65];
+    bool opened = false;
     while (true) {
       try {
         string path = FindPath();
         if (path == null) {
           if (ReceiverPresent) Log("receiver not found (unplugged?)");
-          ReceiverPresent = false; Status = "Receiver not plugged in"; Thread.Sleep(5000); continue;
+          ReceiverPresent = false; opened = false; Status = "Receiver not plugged in"; Thread.Sleep(5000); continue;
         }
-        SafeFileHandle h = CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0x40000000 /*overlapped*/, IntPtr.Zero);
+        ReceiverPresent = true;   // show the icon (and why) even if the open below fails
+        SafeFileHandle h = CreateFile(path, 0x80000000 /*read only*/, 3, IntPtr.Zero, 3, 0x40000000 /*overlapped*/, IntPtr.Zero);
         if (h.IsInvalid) { Log("open failed, error " + Marshal.GetLastWin32Error()); h.Dispose(); Status = "Can't open the receiver"; Thread.Sleep(5000); continue; }
-        if (!ReceiverPresent) Log("receiver opened");
-        ReceiverPresent = true;
+        if (!opened) Log("receiver opened");
+        opened = true;
         if (Level < 0) Status = "Waiting for the first report";
         using (FileStream fs = new FileStream(h, FileAccess.Read, 65, true)) {
           while (true) {
             int n = fs.ReadAsync(b, 0, 65).Result;
+            if (n == 0) throw new IOException("empty read");   // don't spin
             // raw status bytes 3..11 for the battery study (bytes 9-10 may be battery voltage)
             if (n >= 12 && b[1] == 0xAA && b[2] == 0xFA) Log("FA " + BitConverter.ToString(b, 3, 9).Replace("-", " "));
             int lvl = Parse(b, n);
@@ -407,7 +463,7 @@ sealed class Painter : IDisposable {
   }
 
   static string Ago(DateTime t) {
-    int sec = (int)(DateTime.Now - t).TotalSeconds;
+    int sec = Math.Max(0, (int)(DateTime.Now - t).TotalSeconds);   // the clock can move back
     if (sec < 60) return sec + " s ago";
     if (sec < 3600) return sec / 60 + " min ago";
     return Math.Round(sec / 3600.0, 1) + " h ago";
@@ -432,7 +488,7 @@ sealed class Painter : IDisposable {
       // header: mouse glyph, name, connection
       g.DrawString("", fIcon, fg, pad, Px(18));
       g.DrawString("AJ139 V2 MC", fTitle, fg, pad + Px(24), Px(15));
-      string conn = st.Stale ? "No recent update" : st.Level >= 0 ? "2.4G receiver" : st.Status;
+      string conn = st.Stale ? "No recent update" : st.Level >= 0 || st.Charging ? "2.4G receiver" : st.Status;
       g.DrawString(conn, fSmall, sub, new RectangleF(0, Px(17), W - pad, Px(20)), far);
 
       // big percentage + verdict
@@ -453,9 +509,9 @@ sealed class Painter : IDisposable {
 
       // details
       string l1 = st.Level >= 0 || st.Charging ? "Updated " + st.Last.ToString("HH:mm:ss") + Dot + Ago(st.Last) : "The mouse reports about once a minute";
-      string l2 = st.Charging ? "Cable connected - the % isn't reliable while charging" : st.Stale ? "No battery update for " + (int)(DateTime.Now - st.Last).TotalMinutes + " min - mouse asleep or off?"
-                : st.Drain > 0 ? "About " + Hours(st.Level / st.Drain) + " of use left" + Dot + "-" + st.Drain.ToString("0.0") + "%/h"
-                : st.Level >= 0 ? "Time left: estimating (needs 2 h of use since the last charge)" : "";
+      string l2 = st.Stale ? "No battery update for " + (int)(DateTime.Now - st.Last).TotalMinutes + " min - mouse asleep or off?" : st.Charging ? "Cable connected - the % isn't reliable while charging"
+                : st.Drain > 0 ? "Up to " + Hours(st.Level / st.Drain) + " of use left" + Dot + "-" + st.Drain.ToString("0.0") + "%/h"
+                : st.Level >= 0 ? "Time left: needs 2 h of use" : "";
       g.DrawString(l1, fSmall, sub, pad, Px(122));
       g.DrawString(l2, fSmall, sub, pad, Px(144));
 
@@ -560,7 +616,8 @@ sealed class TrayContext : ApplicationContext {
     tray.MouseClick += delegate(object s, MouseEventArgs e) {
       if (e.Button != MouseButtons.Left) return;
       if (fly.Visible) { fly.Hide(); return; }
-      if ((DateTime.Now - fly.HiddenAt).TotalMilliseconds < 300) return;   // this click just closed it
+      double since = (DateTime.Now - fly.HiddenAt).TotalMilliseconds;
+      if (since >= 0 && since < 300) return;   // this click just closed it
       fly.ShowNearCursor();
     };
     SystemEvents.UserPreferenceChanged += OnPreferenceChanged;   // theme / accent changes, no polling
@@ -600,7 +657,7 @@ sealed class TrayContext : ApplicationContext {
       }
       shownKey = key;
     }
-    string tip = st.Charging ? "AJ139 V2 MC: charging\nUpdated " + (int)(DateTime.Now - st.Last).TotalMinutes + " min ago" : st.Level < 0 ? "AJ139 V2 MC\n" + st.Status : "AJ139 V2 MC: " + st.Level + "%\nUpdated " + (int)(DateTime.Now - st.Last).TotalMinutes + " min ago";
+    string tip = st.Charging ? "AJ139 V2 MC: charging\nUpdated " + Math.Max(0, (int)(DateTime.Now - st.Last).TotalMinutes) + " min ago" : st.Level < 0 ? "AJ139 V2 MC\n" + st.Status : "AJ139 V2 MC: " + st.Level + "%\nUpdated " + Math.Max(0, (int)(DateTime.Now - st.Last).TotalMinutes) + " min ago";
     tray.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;   // NotifyIcon limit
     if (fly.Visible) fly.Invalidate();
   }
@@ -638,7 +695,8 @@ static class Toaster {
   [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
   interface IPropertyStore { void GetCount(out uint c); void GetAt(uint i, out PropKey k); void GetValue(ref PropKey k, out PropVar v); void SetValue(ref PropKey k, ref PropVar v); void Commit(); }
   [StructLayout(LayoutKind.Sequential, Pack = 4)] struct PropKey { public Guid fmtid; public uint pid; }
-  [StructLayout(LayoutKind.Explicit)] struct PropVar { [FieldOffset(0)] public ushort vt; [FieldOffset(8)] public IntPtr p; }
+  // Size = a full PROPVARIANT on x64: PropVariantClear zeroes all 24 bytes
+  [StructLayout(LayoutKind.Explicit, Size = 24)] struct PropVar { [FieldOffset(0)] public ushort vt; [FieldOffset(8)] public IntPtr p; }
   [DllImport("ole32.dll")] static extern int PropVariantClear(ref PropVar v);
   [DllImport("shell32.dll")] static extern int SetCurrentProcessExplicitAppUserModelID([MarshalAs(UnmanagedType.LPWStr)] string id);
 
@@ -698,6 +756,7 @@ static class Program {
       AjBattery.DpiCacheFile = Path.Combine(dir, "dpi.txt");
       AjBattery.LogFile = Path.Combine(dir, "log.txt");
       AjBattery.LoadDpiCache();
+      AjBattery.Replay(AjBattery.LogFile);
       AjBattery.Log("started");
       Toaster.Register();
       // record why the app ends, so a silent exit leaves a trace in log.txt
@@ -763,7 +822,9 @@ static class Program {
       if (m == 60) ok &= AjBattery.DrainPerHour() == -1;                                // < 2 h: no estimate
     }
     double d = AjBattery.DrainPerHour(); ok &= d > 1.7 && d < 2.3;
-    AjBattery.OnLevel(100, t0.AddMinutes(200));                                         // charged (+10): reset
+    int before = AjBattery.Level;
+    AjBattery.OnLevel(100, t0.AddMinutes(200)); ok &= AjBattery.Level == before;       // one +10 report: not yet
+    AjBattery.OnLevel(100, t0.AddMinutes(201));                                         // two in a row: charged, reset
     ok &= AjBattery.Level == 100 && AjBattery.DrainPerHour() == -1;
     // drain is fitted over time of use: a 40 h idle gap in the middle must not dilute the 2 %/h rate
     AjBattery.ResetForTest();
@@ -778,9 +839,33 @@ static class Program {
     string ld = Path.Combine(Path.GetTempPath(), "aj139-logtest-" + Guid.NewGuid().ToString("N"));
     Directory.CreateDirectory(ld); AjBattery.LogFile = Path.Combine(ld, "log.txt");
     string big = new string('x', 1000);
-    for (int i = 0; i < 1500; i++) AjBattery.Log(big);   // ~1.5 MB = 7 rolls of 200 KB
-    ok &= Directory.GetFiles(ld, "log-*.txt").Length == 5 && File.Exists(AjBattery.LogFile) && new FileInfo(AjBattery.LogFile).Length <= 205000;
+    File.WriteAllText(Path.Combine(ld, "log-1st-discharge.txt"), "mine");
+    for (int i = 0; i < 1500; i++) AjBattery.Log(big + i);   // ~1.5 MB = 7 rolls of 200 KB
+    ok &= File.Exists(Path.Combine(ld, "log-1st-discharge.txt"));                        // not ours: never deleted
+    long len = new FileInfo(AjBattery.LogFile).Length;
+    AjBattery.Log("read error: x"); long once = new FileInfo(AjBattery.LogFile).Length;
+    AjBattery.Log("read error: x"); ok &= once > len && new FileInfo(AjBattery.LogFile).Length == once;   // repeat skipped
+    ok &= Directory.GetFiles(ld, "log-*.txt").Length == 6 && File.Exists(AjBattery.LogFile) && new FileInfo(AjBattery.LogFile).Length <= 205000;
+    // replay: history comes back from the log after a restart, charging lines included
+    File.Delete(AjBattery.LogFile);
+    foreach (string f in Directory.GetFiles(ld, "log-*.txt")) File.Delete(f);
+    File.WriteAllText(AjBattery.LogFile, "2026-01-01 09:00:00 battery raw 55 shown 55\r\n2026-01-01 09:01:00 battery raw 54 shown 54\r\n");
+    AjBattery.ResetForTest(); AjBattery.Replay(AjBattery.LogFile);
+    ok &= AjBattery.Level == 55 && AjBattery.Raw == 54 && File.ReadAllLines(AjBattery.LogFile).Length == 2;
+    // a DPI cache saved before the AJAZZ app was ever opened (no stages) keeps the active stage
+    AjBattery.DpiCacheFile = Path.Combine(ld, "dpi.txt");
+    AjBattery.OnDpiEvent(3, t0); AjBattery.DpiActive = -1; AjBattery.LoadDpiCache(); ok &= AjBattery.DpiActive == 3;
+    AjBattery.DpiCacheFile = null; AjBattery.DpiActive = -1; AjBattery.DpiChanged = DateTime.MinValue;
     AjBattery.LogFile = null; Directory.Delete(ld, true);
+    // 24 Dec: placeholder 80 with its DPI frame missed, first reading after start
+    AjBattery.ResetForTest();
+    AjBattery.OnLevel(80, t0); AjBattery.OnLevel(40, t0); ok &= AjBattery.Level == 40;
+    // 16 Dec: a single noisy +10 reading is not a charge
+    AjBattery.OnLevel(52, t0.AddMinutes(1)); AjBattery.OnLevel(39, t0.AddMinutes(2)); ok &= AjBattery.Level == 40;
+    // clock moving back (end of DST) adds no negative time of use
+    AjBattery.ResetForTest();
+    for (int m = 0; m <= 180; m += 10) AjBattery.OnLevel(90 - m / 30, t0.AddMinutes(m - (m > 90 ? 60 : 0)));
+    d = AjBattery.DrainPerHour(); ok &= d > 1.7 && d < 2.6;
     // charging flag: [11] of a battery frame (28 Nov: 0 -> 1 when the dead mouse was plugged in)
     ok &= AjBattery.ParseCharging(B(0, 0xAA, 0xFA, 0xAE, 0x5A, 0x38, 1, 1, 1, 0xD0, 0x5A, 0x01), 12) == 1;
     ok &= AjBattery.ParseCharging(B(0, 0xAA, 0xFA, 0xAE, 0x2F, 0x38, 1, 1, 1, 0xD0, 0x24, 0x00), 12) == 0;
