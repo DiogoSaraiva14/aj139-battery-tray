@@ -72,7 +72,7 @@ The byte meanings come from watching how values change:
 - **DPI button:** the stage number cycles 5 → 6 → 1 → 2 as you press it.
 - **DPI settings:** the uint16 values read as 400 / 900 / 1200 / 1600 / 2400 / 3200, which match the vendor app.
 - **Charging:** byte 11 went from `00` to `01` the moment the dead mouse was plugged in, and the reports kept coming over the dongle. While it is `01` the % is not a state of charge: it jumped from 0 to 84 in 26 s and then sat at 88–90 for over 30 minutes.
-- **Wake-up placeholder:** after the mouse has been idle, it sends the DPI frame without any button press, followed by a battery frame whose byte 10 is always `0x50` (80), whatever the real level (120 of 120 in the logs, true level 100% down to 34%). The app drops an 80 that arrives within 2 s of a DPI frame. The DPI frame is sometimes missed, so the app also holds back an 80 that is the very first reading, and needs two reports to accept a jump.
+- **Wake-up placeholder:** after the mouse has been idle, it sends the DPI frame without any button press, followed by a battery frame whose byte 10 is always `0x50` (80), whatever the real level (120 of 120 in the logs, true level 100% down to 34%). The app drops an 80 that arrives within 2 s of a DPI frame. The DPI frame is sometimes missed, so the app also holds back an 80 that is the very first reading, and needs two reports to accept a jump below 100.
 
 ## Battery display
 
@@ -86,7 +86,7 @@ A full day of raw logs (290 reports, 100% → 90% over about 5 hours) showed:
 So the app:
 
 - shows the **highest of the last 12 reports** (by count, so pauses don't matter), which removes the load dips;
-- **only lets the value go down** between charges. It goes up after two reports in a row 10 or more above it, or when all 12 recent reports are above it (a top-up);
+- **only lets the value go down** between charges. It goes up after two reports in a row 10 or more above it (a single 100 is enough), or when all 12 recent reports are above it (a top-up);
 - estimates time left from a **straight-line fit over time of use** since the last charge, shown only after 2 hours of use, rounded to hours and worded "up to": the drop gets faster below about 45%, so the line is optimistic. The history is rebuilt from the log after a restart. Gaps over 30 minutes count as no time, because the mouse only reports while awake;
 - below **20%** switches to the **median of the last 5 reports** instead of the maximum. Near empty the dips are real voltage sag: in a full discharge the raw value sat at 2–8 for about 15 hours while the max-of-12 rule kept showing 7%;
 - ignores readings while the **charging cable** is connected, and starts fresh from the first reading after a real charge;
