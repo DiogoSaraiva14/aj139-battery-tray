@@ -96,10 +96,11 @@ static class AjBattery {
         if (Charging) { Charging = false; fullNotified = false; fullRun = 0; if (chgRun >= 3) { hist.Clear(); Level = -1; } chgRun = 0; }
         // a placeholder whose DPI frame was missed can be the very first reading (24 Dec: 80 shown for 48 min at 43%)
         if (raw == 80 && hist.Count == 0 && !skipped80) { skipped80 = true; Log("battery raw " + raw + " held back"); return; }
-        // one report 10 above is noise or recovery (16 Dec: 26 -> 36 for one reading); two in a row is a charge
+        // one report 10 above is noise or recovery (16 Dec: 26 -> 36 for one reading); two in a row is a charge. A 100 is
+        // taken at once: it is neither the placeholder nor noise in the logs (29 Dec: 3% stayed 6 min after a charge)
         jumpRun = Level >= 0 && raw >= Level + ChargeJump ? jumpRun + 1 : 0;
-        if (jumpRun == 1) { Raw = raw; LastReport = now; Log("battery raw " + raw + " shown " + Level); return; }
-        if (jumpRun > 1) { hist.Clear(); jumpRun = 0; }              // charged: new discharge starts here
+        if (jumpRun == 1 && raw < 100) { Raw = raw; LastReport = now; Log("battery raw " + raw + " shown " + Level); return; }
+        if (jumpRun > 0) { hist.Clear(); jumpRun = 0; }              // charged: new discharge starts here
         hist.Add(new KeyValuePair<DateTime, int>(now, raw));
         if (hist.Count > MaxHist) hist.RemoveAt(0);
         int peak = -1, low = 101, k = Math.Min(Window, hist.Count);
@@ -823,8 +824,9 @@ static class Program {
     }
     double d = AjBattery.DrainPerHour(); ok &= d > 1.7 && d < 2.3;
     int before = AjBattery.Level;
-    AjBattery.OnLevel(100, t0.AddMinutes(200)); ok &= AjBattery.Level == before;       // one +10 report: not yet
-    AjBattery.OnLevel(100, t0.AddMinutes(201));                                         // two in a row: charged, reset
+    AjBattery.OnLevel(99, t0.AddMinutes(200)); ok &= AjBattery.Level == before;        // one +10 report: not yet
+    AjBattery.OnLevel(99, t0.AddMinutes(201)); ok &= AjBattery.Level == 99;             // two in a row: charged, reset
+    AjBattery.ResetForTest(); AjBattery.OnLevel(3, t0); AjBattery.OnLevel(100, t0.AddMinutes(200));   // a 100 is taken at once
     ok &= AjBattery.Level == 100 && AjBattery.DrainPerHour() == -1;
     // drain is fitted over time of use: a 40 h idle gap in the middle must not dilute the 2 %/h rate
     AjBattery.ResetForTest();
